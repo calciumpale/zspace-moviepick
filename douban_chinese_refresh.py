@@ -5,11 +5,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode, urlsplit
 
 import requests
 
+from discovery_refresh import write
 from douban_refresh import HEADERS, today
 
 
@@ -133,15 +133,7 @@ def publish(index, output):
         raise ValueError("too few validated movies or television series to publish")
     catalog = {"source": "豆瓣电影与电视剧 · 中国大陆、香港、台湾", "source_url": SOURCE_URL,
                "as_of": today(), "movies": movies, "series": series}
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
-        scratch = Path(stream.name)
-        try:
-            json.dump(catalog, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.write("\n")
-            stream.flush()
-            scratch.replace(output)
-        finally:
-            scratch.unlink(missing_ok=True)
+    write(catalog, output, mode=0o600)
     print(f"Published {len(movies)} movies and {len(series)} television titles", flush=True)
 
 

@@ -1,11 +1,15 @@
 """Read-only film and TV discovery metadata. Catalog IDs never resolve to download URLs here."""
+from bisect import bisect_right
 from calendar import monthrange
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import cached_property, lru_cache
 from itertools import chain, zip_longest
 import hashlib
 import json
+import logging
 import os
+from operator import itemgetter
 from pathlib import Path
 import re
 import stat
@@ -16,6 +20,7 @@ BUNDLED = Path(__file__).resolve().parent / "catalog"
 LIVE = Path(os.environ.get("DIRECT_PICK_CATALOG_DIR", "/catalog-live"))
 IMDB_UPDATED = Path(os.environ.get("DIRECT_PICK_CATALOG_OUTPUT_DIR") or os.environ.get("DIRECT_PICK_IMDB_DIR")
                     or Path(os.environ.get("DIRECT_PICK_DATA", "/data")) / "catalog")
+LOG = logging.getLogger(__name__)
 # Only read these fixed filenames. The optional live directory is the original picker's public metadata volume.
 BOARDS = {"netflix": ("Netflix", "catalog.json"), "china": ("国产影视", "iqiyi.json"),
           "imdb": ("IMDb 评分榜", "imdb.json"), "douban": ("豆瓣高分", "douban.json"),
@@ -142,19 +147,44 @@ class _Shelf:
         self.cards = cards
         self.by_id = {card["id"]: card for card in cards}
         self.by_kind = {"movie": [], "tv": [], "": cards}
+        self.by_genre = defaultdict(list)
         for card in cards:
-            self.by_kind[card["kind"]].append(card)
+            kind = card["kind"]
+            self.by_kind[kind].append(card)
+            for genre in card.get("genres", ()):
+                self.by_genre[kind, genre].append(card)
+                self.by_genre["", genre].append(card)
 
     @cached_property
     def titles(self):
-        entries = []
+        entries, offsets, text, size = [], [], [], 0
         for card in self.cards:
             variants = [card["title"], *card["aliases"]]
             if card.get("imdb_id"):
                 variants.extend([card.get("original_title", ""), card["imdb_id"], card["id"]])
             names = tuple(dict.fromkeys(_normal(value) for value in variants if value))
-            entries.append(("\0".join(names), names, card))
-        return entries
+            haystack = "\0".join(names).encode()
+            entries.append(names)
+            offsets.append(size)
+            text.append(haystack)
+            size += len(haystack) + 1
+        offsets.append(size)
+        return b"\0".join(text), offsets, entries
+
+    def matches(self, term, kind, ids):
+        text, offsets, entries = self.titles
+        needle = term.encode()
+        start = 0
+        # Search the contiguous names once. Separators cannot appear in a normalized query.
+        while (hit := text.find(needle, start)) >= 0:
+            position = bisect_right(offsets, hit) - 1
+            start = offsets[position + 1]
+            card = self.cards[position]
+            if kind and card["kind"] != kind or ids is not None and card["id"] not in ids:
+                continue
+            names = entries[position]
+            rank = 0 if term in names else 1 if any(name.startswith(term) for name in names) else 2
+            yield rank, position, card
 
     @cached_property
     def exact_imdb_names(self):
@@ -253,7 +283,10 @@ def _card(board, item, kind, groups):
     if board != "imdb" and not re.fullmatch(r"[1-9][0-9]{0,17}", local_id):
         return None
     url = item.get("url")
-    parts = _official(url)
+    try:
+        parts = _official(url)
+    except ValueError:
+        return None
     if parts.query:
         return None
     if board == "netflix":
@@ -359,8 +392,8 @@ def _metadata(path, stamp):
     return {}
 
 
-def _metadata_key():
-    for root in (IMDB_UPDATED, LIVE, BUNDLED):
+def _metadata_key(roots):
+    for root in reversed(roots):
         path = root / "metadata.json"
         try:
             info = path.lstat()
@@ -397,12 +430,18 @@ def _snapshot(board, path, stamp, metadata_key):
         if not isinstance(rows, list) or not 1 <= len(rows) <= 12000:
             raise ValueError("片单缺少电影或剧集")
         cards = []
+        invalid = 0
         for item in rows:
             card = _card(board, item, kind, groups)
-            if card and card["id"] not in seen:
+            if card is None:
+                invalid += 1
+            elif card["id"] not in seen:
                 seen.add(card["id"])
                 _add_metadata(card, metadata.get(card["id"]))
                 cards.append(card)
+        if invalid:
+            LOG.warning("catalog_rows_skipped board=%s snapshot=%s kind=%s invalid=%d total=%d",
+                        board, path.name, kind, invalid, len(rows))
         if not cards:
             raise ValueError("片单缺少有效作品")
         if board == "imdb" and all("rank" in card for card in cards):
@@ -425,9 +464,10 @@ def _snapshot(board, path, stamp, metadata_key):
     return meta, _Shelf(ordered)
 
 
-def _snapshot_key(board, filename, roots):
+def _snapshot_key(board, filename, roots, metadata_key=...):
     choices = []
-    metadata_key = _metadata_key()
+    if metadata_key is ...:
+        metadata_key = _metadata_key(roots)
     for priority, root in enumerate(roots):
         path = root / filename
         try:
@@ -519,18 +559,29 @@ def _recent_releases(shelves, today):
             _Shelf(cards))
 
 
-def _load(board):
+def _catalog_files():
+    roots = []
+    for root in (BUNDLED, LIVE, IMDB_UPDATED):
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError:
+            continue
+    return roots, _metadata_key(roots)
+
+
+def _load(board, files=None):
     board = public_board(board)
     if board not in BOARDS:
         raise ValueError("未找到此片单。")
     if board == "new-releases":
-        return _recent_releases(tuple(shelf for _, shelf in _work_shelves()), _today())
-    roots = (BUNDLED, LIVE, IMDB_UPDATED)
-    key = _snapshot_key(board, BOARDS[board][1], roots)
+        return _recent_releases(tuple(shelf for _, shelf in _work_shelves(files)), _today())
+    roots, metadata_key = files or _catalog_files()
+    key = _snapshot_key(board, BOARDS[board][1], roots, metadata_key)
     if board != "china":
         return _snapshot(*key) if key else (_empty_meta(board), _EMPTY_SHELF)
     extra_keys = tuple((label, extra) for schema, filename, label in CHINA_ADDITIONS
-                       if (extra := _snapshot_key(schema, filename, (BUNDLED, LIVE, IMDB_UPDATED))))
+                       if (extra := _snapshot_key(schema, filename, roots, metadata_key)))
     return _chinese_library(key, extra_keys)
 
 
@@ -538,22 +589,29 @@ def _copy(card):
     return {k: list(v) if isinstance(v, list) else v for k, v in card.items()}
 
 
-def board_info(board):
-    meta, _ = _load(board)
+def _copy_meta(meta):
     return dict(meta, counts=dict(meta["counts"]))
 
 
+def board_info(board):
+    meta, _ = _load(board)
+    return _copy_meta(meta)
+
+
 def boards():
-    return [dict(meta, counts=dict(meta["counts"])) for meta, _ in _work_shelves()] + [board_info("new-releases")]
+    charts = list(_work_shelves())
+    charts.append(_recent_releases(tuple(shelf for _, shelf in charts), _today()))
+    return [_copy_meta(meta) for meta, _ in charts]
 
 
-def _work_shelves():
+def _work_shelves(files=None):
+    files = files or _catalog_files()
     for board in WORK_BOARDS:
-        yield _load(board)
+        yield _load(board, files)
 
 
-def _search_catalog():
-    key = _snapshot_key("imdb", "imdb_search.json", (BUNDLED, LIVE, IMDB_UPDATED))
+def _search_catalog(files=None):
+    key = _snapshot_key("imdb", "imdb_search.json", *(files or _catalog_files()))
     return _snapshot(*key)[1] if key else _EMPTY_SHELF
 
 
@@ -612,31 +670,26 @@ def _unique_works(entries):
         yield card
 
 
-def _matching_works(rows, term, kind, ids=None):
-    exact, starting, containing = [], [], []
-    for haystack, variants, card in rows:
-        if (term not in haystack or kind and card["kind"] != kind or
-                ids is not None and card["id"] not in ids):
+def _matching_works(shelves, search_shelf, term, kind, ids):
+    ranked = [[], [], []]
+    for index, shelf in enumerate((*shelves, search_shelf)):
+        if shelf is _EMPTY_SHELF:
             continue
-        if term in variants:
-            exact.append(card)
-        elif any(value.startswith(term) for value in variants):
-            starting.append(card)
-        else:
-            containing.append(card)
-    return chain(exact, starting, containing)
+        for rank, position, card in shelf.matches(term, kind, ids):
+            # Keep interleaved chart order within each rank before trailing search-only results.
+            order = (index == len(shelves), position, index)
+            ranked[rank].append((order, card))
+    return (card for bucket in ranked for _, card in sorted(bucket, key=itemgetter(0)))
 
 
 @lru_cache(maxsize=32)
-def _catalog_search(shelves, search_shelf, term, kind):
-    if term:
-        titles = chain(_interleave([shelf.titles for shelf in shelves]), search_shelf.titles)
-        return tuple(_unique_works(_matching_works(titles, term, kind)))
+def _combined_works(shelves, kind):
     return tuple(_unique_works(card for card in _interleave([shelf.cards for shelf in shelves])
                                if not kind or card["kind"] == kind))
 
 
-def items(board, query="", page=1, kind="", limit=30, only_ids=None, genre="", sort="default"):
+def items(board, query="", page=1, kind="", limit=30, only_ids=None, genre="", sort="default",
+          *, include_info=False):
     """Apply catalog filters and ordering across the complete pool before pagination."""
     board = public_board(board)
     if board != "all" and board not in BOARDS:
@@ -652,39 +705,46 @@ def items(board, query="", page=1, kind="", limit=30, only_ids=None, genre="", s
     if not isinstance(query, str) or len(query) > 300:
         raise ValueError("搜索片名过长。")
     term = _normal(query)
-    if query.strip() and not term:
-        return {"board": board, "items": [], "page": page, "limit": limit, "total": 0, "pages": 0, "genres": []}
     ids = None if only_ids is None else set(only_ids)
-    if ids == set():
+    meta, shelf = _load(board) if include_info and board != "all" else (None, None)
+    available = None
+    if (query.strip() and not term) or (ids is not None and not ids):
         selected = ()
     elif board != "all":
-        shelf = _load(board)[1]
+        if shelf is None:
+            _, shelf = _load(board)
         if term:
-            selected = list(_matching_works(shelf.titles, term, kind, ids))
+            selected = list(_matching_works((shelf,), _EMPTY_SHELF, term, kind, ids))
+        elif ids is None:
+            kind = kind or ""
+            available = {label for label in GENRES if (kind, label) in shelf.by_genre}
+            selected = shelf.by_genre.get((kind, genre), ()) if genre else shelf.by_kind[kind]
         else:
-            typed = shelf.by_kind[kind or ""]
-            selected = typed if ids is None else [row for row in typed if row["id"] in ids]
+            selected = [row for row in shelf.by_kind[kind or ""] if row["id"] in ids]
     else:
-        shelves = tuple(shelf for _, shelf in _work_shelves())
-        search_shelf = _search_catalog() if term else _EMPTY_SHELF
-        if ids is None:
-            selected = _catalog_search(shelves, search_shelf, term, kind)
+        files = _catalog_files()
+        shelves = tuple(shelf for _, shelf in _work_shelves(files))
+        if term:
+            matches = _matching_works(shelves, _search_catalog(files), term, kind, ids)
+            selected = list(_unique_works(matches))
+        elif ids is None:
+            selected = _combined_works(shelves, kind)
         else:
             rows = _interleave([shelf.cards for shelf in shelves])
-            if term:
-                titles = chain(_interleave([shelf.titles for shelf in shelves]), search_shelf.titles)
-                rows = _matching_works(titles, term, kind, ids)
-            else:
-                rows = (row for row in rows if row["id"] in ids and (not kind or row["kind"] == kind))
-            selected = list(_unique_works(rows))
-    available = {label for row in selected for label in row.get("genres", ())}
-    if genre:
-        selected = [row for row in selected if genre in row.get("genres", ())]
+            selected = list(_unique_works(row for row in rows if row["id"] in ids and
+                                          (not kind or row["kind"] == kind)))
+    if available is None:
+        available = {label for row in selected for label in row.get("genres", ())}
+        if genre:
+            selected = [row for row in selected if genre in row.get("genres", ())]
     if sort == "date":
         selected = sorted(selected, key=lambda row: row.get("release_date") or row["year"], reverse=True)
     elif sort == "rating":
         selected = sorted(selected, key=lambda row: row.get("rating", 0), reverse=True)
     start = (page - 1) * limit
-    return {"board": board, "items": [_copy(r) for r in selected[start:start + limit]], "page": page,
-            "limit": limit, "total": len(selected), "pages": (len(selected) + limit - 1) // limit,
-            "genres": [label for label in GENRES if label in available]}
+    result = {"board": board, "items": [_copy(r) for r in selected[start:start + limit]], "page": page,
+              "limit": limit, "total": len(selected), "pages": (len(selected) + limit - 1) // limit,
+              "genres": [label for label in GENRES if label in available]}
+    if include_info:
+        result["info"] = _copy_meta(meta) if meta is not None else None
+    return result

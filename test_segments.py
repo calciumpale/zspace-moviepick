@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import requests
 import segments
@@ -22,12 +23,13 @@ SIZE = 32 * 1024**2 + 351
 BODY = hashlib.shake_256(b"local-author-range-fixture").digest(SIZE)
 SHA = hashlib.sha256(BODY).hexdigest()
 URL = "https://sample.example/original"
+REDIRECTS = {"https://sample.example/media", "https://sample.example/mirror"}
 PREFIX = 12177
 
 
 class Provider:
     def allowed_url(self, url, identifier, kind):
-        return url == URL
+        return url == URL or url in REDIRECTS
 
     def resolve(self, identifier, kind):
         return {"title": "sample", "files": [{"name": "sample.mp4", "size": SIZE, "url": URL, "sha256": SHA}]}
@@ -45,14 +47,22 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         fixture = self.server
         requested = self.headers.get("Range")
-        pair = re.fullmatch(r"bytes=(\d+)-(\d+)", requested) if requested else None
-        start, end = (tuple(map(int, pair.groups())) if pair else (0, SIZE-1))
+        pair = re.fullmatch(r"bytes=(\d+)-(\d*)", requested) if requested else None
+        start, end = (int(pair[1]), int(pair[2] or SIZE - 1)) if pair else (0, SIZE - 1)
         with fixture.lock:
             fixture.requests.append((start, end, requested))
             mode = fixture.mode
             limit_once = mode in ("throttle", "retry-later") and end and pair and start not in fixture.refused
             if limit_once:
                 fixture.refused.add(start)
+        if mode in ("redirect-cut", "redirect-split") and self.path == "/original":
+            self.send_response(302)
+            use_mirror = mode == "redirect-split" and pair and end > 0 and (start == 0 or not pair[2])
+            target = "mirror" if use_mirror else "media"
+            self.send_header("Location", f"https://sample.example/{target}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if limit_once:
             self.send_response(429)
             self.send_header("Content-Length", "0")
@@ -60,7 +70,7 @@ class Origin(BaseHTTPRequestHandler):
                 self.send_header("Retry-After", "60")
             self.end_headers()
             return
-        if requested and mode in ("withdraw", "withdraw-corrupt"):
+        if requested and mode in ("withdraw", "withdraw-corrupt", "withdraw-cut"):
             start, end = 0, SIZE-1
             partial = False
         else:
@@ -94,11 +104,17 @@ class Origin(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
+            if mode in ("withdraw-cut", "redirect-cut"):
+                early = BODY[:2 * CHUNK]
+                self.wfile.write(early if mode == "redirect-cut" else early[:-1] + bytes([early[-1] ^ 1]))
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
             for p in range(start, end+1, CHUNK):
                 if mode == "ramp":
                     time.sleep(0.04)
                 data = BODY[p:min(end+1, p+CHUNK)]
-                if mode == "withdraw-corrupt" and p + len(data) > SIZE-1:
+                if self.path == "/mirror" or (mode == "withdraw-corrupt" and p + len(data) > SIZE-1):
                     data = data[:-1] + bytes([data[-1] ^ 1])
                 self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, threading.BrokenBarrierError):
@@ -111,8 +127,8 @@ class Origin(BaseHTTPRequestHandler):
 def make_queue(root, port, max_connections=36):
     class Local(requests.Session):
         def get(self, url, **kwargs):
-            assert url == URL
-            return super().get(f"http://127.0.0.1:{port}/original", **kwargs)
+            assert url == URL or url in REDIRECTS
+            return super().get(f"http://127.0.0.1:{port}{urlsplit(url).path}", **kwargs)
     return Queue(root / "db", root / "movies", root / "tv", Provider(), workers=1, session_factory=Local,
                  max_connections=max_connections)
 
@@ -192,6 +208,51 @@ class SegmentsTest(unittest.TestCase):
         self.srv.mode = "withdraw"
         job = self.restart()
         self.assertEqual((job["status"], job["connection_limit"]), ("completed", 1), job)
+        self.assertEqual(hashlib.sha256(self.final.read_bytes()).hexdigest(), SHA)
+
+    def test_equal_etags_at_different_redirect_targets_do_not_mix_files(self):
+        self.srv.mode = "redirect-split"
+        item = self.q.provider.resolve("sample:1", "movie")
+        del item["files"][0]["sha256"]
+        with patch.object(self.q.provider, "resolve", return_value=item):
+            self.q.run_one()
+        job = self.q.jobs()[0]
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(hashlib.sha256(self.final.read_bytes()).hexdigest(), SHA)
+        self.assertEqual(job["connection_limit"], 1)
+
+    def test_hashless_sequential_resume_rechecks_prefix_at_changed_redirect_target(self):
+        self.srv.mode = "redirect-cut"
+        item = Provider().resolve("sample:1", "movie")
+        del item["files"][0]["sha256"]
+        with patch.object(Provider, "resolve", return_value=item), \
+                patch.object(segments, "MIN_BYTES", 2 * SIZE):
+            self.q.run_one()
+            job = self.q.jobs()[0]
+            self.assertEqual((job["status"], job["downloaded_bytes"]), ("failed", 2 * CHUNK), job)
+            self.srv.mode = "redirect-split"
+            self.srv.requests.clear()
+            job = self.restart()
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(hashlib.sha256(self.final.read_bytes()).hexdigest(), SHA)
+        self.assertEqual([request for _, _, request in self.srv.requests], [f"bytes={2 * CHUNK}-"] * 2 + [None] * 2)
+
+    def test_interrupted_full_fallback_cannot_commit_an_unverified_gap(self):
+        self.migration()
+        self.srv.mode = "cut"
+        self.q.run_one()
+        previous = self.q.jobs()[0]["downloaded_bytes"]
+        lagging_end = PREFIX + (SIZE - PREFIX) // 36
+        self.assertEqual(previous, SIZE - (lagging_end - PREFIX - CHUNK))
+        self.assertLess(2 * CHUNK, lagging_end)
+        self.srv.mode = "withdraw-cut"
+        job = self.restart()
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(job["downloaded_bytes"], previous)
+        self.assertFalse(self.final.exists())
+        self.srv.mode = "withdraw"
+        job = self.restart()
+        self.assertEqual(job["status"], "completed", job)
         self.assertEqual(hashlib.sha256(self.final.read_bytes()).hexdigest(), SHA)
 
     def test_process_kill_reuses_individual_durable_positions(self):

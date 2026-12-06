@@ -1,6 +1,6 @@
 """Persist selected public media and publish complete files in the two mounted libraries."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import ctypes
@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,10 +17,14 @@ import stat
 import sys
 import threading
 import time
+from traceback import extract_tb
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import requests
+
+
+LOG = logging.getLogger(__name__)
 
 
 class DownloadError(ValueError):
@@ -43,6 +48,7 @@ class OriginStatus(DownloadError):
 
 KINDS = ("movie", "tv")
 CHUNK = 256 * 1024
+BASE_HEADERS = {"Accept-Encoding": "identity", "User-Agent": "DirectPick/1.0 (personal media library)"}
 DEFAULT_RANGE_CONNECTIONS = 72
 MAX_RANGE_CONNECTIONS = 1000
 DIR_FLAGS = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
@@ -192,6 +198,11 @@ def _validator(headers):
     return ""
 
 
+def _resource_key(response):
+    # A strong ETag identifies content only within this final resource. Keep signed URLs out of state.
+    return hashlib.sha256(response.url.encode("utf-8")).hexdigest()
+
+
 def _public_url(url, provider, identifier, kind):
     if not isinstance(url, str) or len(url) > 4096 or re.search(r"[\s\\\x00-\x1f\x7f]", url):
         raise DownloadError("来源返回了不能使用的下载地址。")
@@ -265,18 +276,27 @@ class Queue:
         self.connection_lock = threading.Lock()
         self.live = {}
         self.wake = threading.Event()
-        with self.db() as db:
+        self.worker_threads = []
+        with (self.data_dir / "schema.lock").open("a+b") as migration, self.db() as db:
+            fcntl.flock(migration, fcntl.LOCK_EX)
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS hits (id TEXT PRIMARY KEY, kind TEXT, title TEXT, seen REAL)")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY,id TEXT NOT NULL, kind TEXT NOT NULL,title TEXT NOT NULL,status TEXT NOT NULL,
                 downloaded_bytes INTEGER DEFAULT 0,total_bytes INTEGER,files_done INTEGER DEFAULT 0,
                 message TEXT DEFAULT '',created_at REAL,updated_at REAL,plan TEXT,validator TEXT DEFAULT '',
-                ready_sha TEXT DEFAULT '',UNIQUE(id,kind))""")
+                ready_sha TEXT DEFAULT '',origin_key TEXT NOT NULL DEFAULT '',connection_limit INTEGER NOT NULL DEFAULT 1,
+                peak_connections INTEGER NOT NULL DEFAULT 0,active_connections INTEGER NOT NULL DEFAULT 0,UNIQUE(id,kind))""")
             existing = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "origin_key" not in existing:
+                db.execute("ALTER TABLE jobs ADD COLUMN origin_key TEXT NOT NULL DEFAULT ''")
             for name, default in (("connection_limit", 1), ("peak_connections", 0), ("active_connections", 0)):
                 if name not in existing:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_queued ON jobs(created_at) WHERE status='queued'")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(created_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS hits_expiry ON hits(seen)")
             segments.install(db)
 
     @contextmanager
@@ -358,59 +378,96 @@ class Queue:
 
     def _claim(self):
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
-            if row:
-                db.execute("UPDATE jobs SET status='resolving',updated_at=? WHERE job_id=?", (time.time(), row["job_id"]))
-            return row
+            return db.execute("""UPDATE jobs SET status='resolving',updated_at=?
+                              WHERE job_id=(SELECT job_id FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1)
+                              RETURNING *""", (time.time(),)).fetchone()
 
     def start(self):
         threading.Thread(target=self._lead, name="direct-pick-queue", daemon=True).start()
 
     def _lead(self):
-        with open(self.data_dir / "worker.lock", "a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with self.db() as db:
-                db.execute("UPDATE jobs SET status='queued',active_connections=0,updated_at=? WHERE status IN ('resolving','downloading')",
-                           (time.time(),))
+        delay = 0.25
+        with ExitStack() as ownership:
+            while True:
+                try:
+                    lock = ownership.enter_context((self.data_dir / "worker.lock").open("a+b"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self.db() as db:
+                        recovered = db.execute("""UPDATE jobs SET status='queued',active_connections=0,updated_at=?
+                                               WHERE status IN ('resolving','downloading')""", (time.time(),)).rowcount
+                except (OSError, sqlite3.Error) as error:
+                    ownership.close()
+                    LOG.error("download_queue_start_retry type=%s sqlite=%s errno=%s retry_in=%.2fs",
+                              type(error).__name__, getattr(error, "sqlite_errorname", "-"),
+                              getattr(error, "errno", "-"), delay)
+                    time.sleep(delay)
+                    delay = min(delay * 2, 30)
+                else:
+                    break
+            if recovered:
+                LOG.warning("download_queue_recovered jobs=%s", recovered)
             threads = [threading.Thread(target=self._worker, name=f"direct-pick-{i}", daemon=True)
                        for i in range(self.workers)]
             for thread in threads:
                 thread.start()
+            self.worker_threads = threads
             for thread in threads:
                 thread.join()
 
     def _worker(self):
         while True:
+            self.wake.clear()
             try:
                 if self.run_one():
                     continue
-            except (OSError, sqlite3.Error):
+            except (OSError, sqlite3.Error) as error:
+                LOG.error("download_queue_unavailable type=%s sqlite=%s errno=%s", type(error).__name__,
+                          getattr(error, "sqlite_errorname", "-"), getattr(error, "errno", "-"))
                 time.sleep(2)
             self.wake.wait(2)
-            self.wake.clear()
 
     def run_one(self):
         job = self._claim()
         if not job:
             return False
+        outcome = {}
         try:
             self._run(job)
-        except DownloadError as exc:
-            self._update(job, status="failed", message=str(exc))
-        except requests.RequestException:
-            self._update(job, status="failed", message="来源连接中断，已保存收到的片段，可稍后重试。")
-        except OSError:
-            self._update(job, status="failed", message="写入失败，请检查极空间媒体目录和可用空间后重试。")
-        except Exception:
-            self._update(job, status="failed", message="此次未能从来源取得视频，可稍后重试。")
+        except Exception as error:
+            if isinstance(error, DownloadError):
+                message = str(error)
+            elif isinstance(error, requests.RequestException):
+                message = "来源连接中断，已保存收到的片段，可稍后重试。"
+            elif isinstance(error, sqlite3.Error):
+                message = "写入下载任务状态失败，请检查 NAS 数据卷后重试。"
+            elif isinstance(error, OSError):
+                message = "写入失败，请检查极空间媒体目录和可用空间后重试。"
+            else:
+                message = "下载流程异常，可重试或用任务编号查阅日志。"
+            outcome.update(status="failed", message=message)
+            frame, = extract_tb(error.__traceback__, limit=-1)
+            LOG.warning("download_failed job_id=%s kind=%s type=%s location=%s:%s:%s http=%s sqlite=%s errno=%s",
+                        job["job_id"], job["kind"], type(error).__name__, Path(frame.filename).name,
+                        frame.name, frame.lineno, error.status if isinstance(error, OriginStatus) else "-",
+                        getattr(error, "sqlite_errorname", "-"), getattr(error, "errno", "-"))
         finally:
             with self.connection_lock:
                 _, peak = self.live.pop(job["job_id"], (0, 0))
-            with self.db() as db:
-                db.execute("UPDATE jobs SET active_connections=0,peak_connections=MAX(peak_connections,?) WHERE job_id=?",
-                           (peak, job["job_id"]))
-        return True
+        # Release in-memory ownership before exposing "failed", so a retry starts with its own counters.
+        outcome.update(active_connections=0, peak_connections=max(peak, job["peak_connections"]))
+        delay = 0.25
+        while True:
+            try:
+                self._update(job, **outcome)
+            except sqlite3.OperationalError as error:
+                LOG.error("download_state_write_retry job_id=%s status=%s sqlite=%s retry_in=%.2fs", job["job_id"],
+                          outcome.get("status", "completed"), getattr(error, "sqlite_errorname", "-"), delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+            else:
+                if delay > 0.25:
+                    LOG.warning("download_state_write_recovered job_id=%s", job["job_id"])
+                return True
 
     def _run(self, job):
         import segments
@@ -475,15 +532,23 @@ class Queue:
         has_hash = any(k in plan for k in checks)
         self._update(job, downloaded_bytes=offset, total_bytes=expected)
         count = offset
-        headers = {"Accept-Encoding": "identity", "User-Agent": "DirectPick/1.0 (personal media library)"}
-        if offset and offset != expected and (job["validator"] or has_hash):
+        headers = BASE_HEADERS.copy()
+        known_origin = job["origin_key"] if job["validator"].startswith('"') else ""
+        if offset and offset != expected and (known_origin or has_hash):
             headers["Range"] = f"bytes={offset}-"
             if job["validator"]:
                 headers["If-Range"] = job["validator"]
         if not (offset and offset == expected and has_hash):
-            with self.session_factory() as session:
+            with self.session_factory() as session, ExitStack() as responses:
                 session.trust_env = False
-                with _response(session, self.provider, job, plan["url"], headers) as response, self.connection(job):
+                response = responses.enter_context(_response(session, self.provider, job, plan["url"], headers))
+                if ("Range" in headers and not has_hash and response.status_code == 206 and
+                        _resource_key(response) != known_origin):
+                    LOG.warning("download_full_fallback job_id=%s reason=resource_changed", job["job_id"])
+                    responses.close()
+                    headers = BASE_HEADERS
+                    response = responses.enter_context(_response(session, self.provider, job, plan["url"], headers))
+                with self.connection(job):
                     requested_offset = offset if "Range" in headers else 0
                     total = _response_size(response, requested_offset, expected)
                     validator = _validator(response.headers)
@@ -511,7 +576,7 @@ class Queue:
                             if remaining_prefix or not chunk:
                                 continue
                         if not validator_saved:
-                            self._update(job, validator=validator)
+                            self._update(job, validator=validator, origin_key=_resource_key(response))
                             validator_saved = True
                         if total is not None and count + len(chunk) > total:
                             stream.truncate(offset)

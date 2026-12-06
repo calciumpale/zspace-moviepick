@@ -97,6 +97,7 @@ let queueRefreshRequested = false;
 let queueLastRead = 0;
 let queueSyncing = true;
 let queueUnavailable = false;
+let queueStale = '';
 let queueJobs = [];
 const jobRows = new Map();
 const trackerRequests = new Map();
@@ -151,7 +152,9 @@ async function request(path, options = {}) {
   if (options.signal?.aborted) throw options.signal.reason;
   if (!response.ok || !data) {
     const detail = data?.error || data?.message;
-    const error = new Error(typeof detail === 'string' ? detail : '连接失败，请稍后再试。');
+    const message = typeof detail === 'string' ? detail : '连接失败，请稍后再试。';
+    const id = response.headers.get('X-Request-ID');
+    const error = new Error(response.status >= 500 && id ? message + ' 请求编号 ' + id : message);
     error.retryable = [429, 502, 503, 504].includes(response.status) || (response.ok && !data);
     throw error;
   }
@@ -1126,9 +1129,9 @@ function renderQueue() {
     jobRows.get(focusedTracker)?.row.querySelector('[data-tracker-job]')?.focus({ preventScroll: true });
   }
   const message = queueUnavailable ? '暂时无法更新任务列表'
-    : queueSyncing ? '正在同步下载任务…' : '暂无下载任务';
+    : queueStale || (queueSyncing ? '正在同步下载任务…' : '暂无下载任务');
   if (queueState.textContent !== message) queueState.textContent = message;
-  queueState.hidden = !queueUnavailable && queueJobs.length > 0;
+  queueState.hidden = !queueUnavailable && !queueStale && queueJobs.length > 0;
   if (!trackerRequests.size) {
     const next = queueJobs.find((job) => job.tracker_supported && job.tracker_enabled == null &&
       activeStatuses.has(job.status) && !trackerErrors.has(job.job_id));
@@ -1164,6 +1167,8 @@ async function refreshQueue(force = false) {
     queueLastRead = performance.now();
     queueUnavailable = false;
     queueSyncing = Boolean(data.jobs_pending);
+    const stale = (data.jobs_stale || []).map((mode) => downloadModes[mode]?.label).filter(Boolean);
+    queueStale = stale.length ? stale.join('、') + '暂时无法同步，显示上次记录。' : '';
     queueJobs = data.jobs;
     const active = queueJobs.filter((job) => activeStatuses.has(job.status)).length;
     const navCount = byId('nav-count');

@@ -133,7 +133,9 @@ def run_due(output, now, tasks, snapshot_roots=None):
                 future.result()
             except Exception as error:
                 entry.update(status="failed", error=type(error).__name__)
-                LOGGER.warning("%s catalog refresh failed (%s)", name, entry["error"])
+                LOGGER.warning("event=catalog_refresh_failed provider=%s cycle=%s cause=%s http=%s",
+                               name, cycle, entry["error"],
+                               getattr(error, "code", getattr(getattr(error, "response", None), "status_code", "-")))
             else:
                 entry.update(status="ok", last_success=stamp)
                 entry.pop("error", None)
@@ -154,5 +156,6 @@ def watch(output, bundled, live):
             try:
                 run_due(output, datetime.now(SHANGHAI), tasks, (bundled, live, output))
             except OSError as error:
-                LOGGER.warning("Catalog schedule state is unavailable (%s)", type(error).__name__)
+                LOGGER.warning("event=catalog_schedule_unavailable cause=%s errno=%s",
+                               type(error).__name__, error.errno)
             sleep(30)

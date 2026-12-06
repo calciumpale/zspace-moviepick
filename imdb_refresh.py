@@ -19,6 +19,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from discovery_refresh import write
+
 
 IMDB_DOC = "https://developer.imdb.com/non-commercial-datasets/"
 DATASETS = ("title.ratings", "title.basics", "title.akas")
@@ -197,16 +199,7 @@ def save(groups, output, as_of):
                    source_url=IMDB_DOC, as_of=as_of.isoformat(),
                    methodology="各取 250 部，按 IMDb 评分降序，同分按票数降序。剧集含迷你剧。",
                    poster_source="Cinemeta、TVmaze", movies=groups["movie"], series=groups["tv"])
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            stream.write("\n")
-            stream.flush()
-            os.chmod(temporary, 0o644)
-            os.replace(temporary, output)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write(payload, output)
 
 
 def main():

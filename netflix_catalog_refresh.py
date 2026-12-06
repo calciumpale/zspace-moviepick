@@ -5,14 +5,14 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
 import logging
-import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import requests
+
+from discovery_refresh import write
 
 
 BASE = "https://www.netflix.com"
@@ -312,20 +312,7 @@ def refresh(output, previous=None):
         groups.extend(executor.map(supplemental, (genre for genre in GENRES if genre != MAIN_GENRE)))
     day = datetime.now(HK_TIME).date().isoformat()
     payload = combine(groups, prior, day)
-    encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-    if len(encoded) > MAX_SNAPSHOT:
-        raise ValueError("Netflix 片单输出超出限制")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=output.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.chmod(temporary, 0o644)
-            os.replace(temporary, output)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write(payload, output, max_bytes=MAX_SNAPSHOT)
     return len(payload["movies"]), len(payload["series"])
 
 

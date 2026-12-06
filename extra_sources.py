@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError, wait
 import hashlib
+import logging
 import re
 from secrets import token_urlsafe
 from threading import Event, Lock
@@ -10,11 +11,14 @@ import time
 
 from transfers import DownloadError
 
+LOGGER = logging.getLogger(__name__)
+
 
 class ExtraError(ValueError):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, field=None):
         super().__init__(message)
         self.status = status
+        self.field = field
 
 
 _LABELS = {"magnet": "磁力", "quark": "夸克"}
@@ -123,6 +127,7 @@ class ExtraSources:
         self._last_jobs = {mode: [] for mode in _LABELS}
         self._job_reads = {}
         self._job_updated = {}
+        self._job_failures = {}
         self._tracker_actions = {}
 
     @classmethod
@@ -285,17 +290,27 @@ class ExtraSources:
         return [{**job, "mode": mode} for job in jobs]
 
     def _load_jobs(self, mode, adapter):
+        failure = None
         try:
             fetched = adapter.jobs()
-            if isinstance(fetched, list):
-                entries = [{**job, "mode": mode} for job in fetched if isinstance(job, dict)]
-                with self._lock:
-                    self._last_jobs[mode] = entries
-        except (OSError, ValueError, RuntimeError):
-            pass
-        finally:
-            with self._lock:
-                self._job_updated[mode] = time.monotonic()
+            if not isinstance(fetched, list) or any(
+                    not isinstance(job, dict) or not _identifier(job.get("job_id")) for job in fetched):
+                raise ValueError("Invalid job list")
+            entries = [{**job, "mode": mode} for job in fetched]
+        except Exception as error:
+            failure = type(error).__name__
+        with self._lock:
+            previous = self._job_failures.get(mode)
+            if failure:
+                self._job_failures[mode] = failure
+            else:
+                self._job_failures.pop(mode, None)
+                self._last_jobs[mode] = entries
+            self._job_updated[mode] = time.monotonic()
+        if failure and failure != previous:
+            LOGGER.warning("event=provider_jobs_stale provider=%s cause=%s", mode, failure)
+        elif previous and not failure:
+            LOGGER.warning("event=provider_jobs_recovered provider=%s", mode)
 
     def jobs(self):
         reads = []
@@ -310,7 +325,7 @@ class ExtraSources:
                 reads.append(worker)
         _, pending = wait(reads, timeout=_JOB_WAIT)
         with self._lock:
-            return [job for entries in self._last_jobs.values() for job in entries], bool(pending)
+            return [job for entries in self._last_jobs.values() for job in entries], bool(pending), sorted(self._job_failures)
 
     def retry(self, job_id):
         mode, _, _ = job_id.partition(":")

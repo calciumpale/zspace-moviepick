@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 from contextlib import contextmanager
@@ -23,6 +25,23 @@ class Provider:
 
 
 class MatchTests(unittest.TestCase):
+    def test_same_year_releases_only_compare_plausible_works(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            queue = Queue(root / "data", root / "movie", root / "tv", Provider(), workers=1)
+            matcher = Matcher(queue, Provider())
+            unrelated = [dict(MATCH, id=f"video:{i}", title=f"别的影片{i}") for i in range(60)]
+            verified = unrelated + [MATCH, dict(MATCH, id="exact", title="无同名", imdb_id="tt1", year=2020)]
+            with queue.db() as db:
+                db.executemany("INSERT INTO direct_checks VALUES (?,?,?)",
+                               ((card["id"], json.dumps(card), time.time() + 300) for card in verified))
+            works = [dict(MOVIE, id=f"catalog:{i}", title=f"档案{i}", aliases=[]) for i in range(100)]
+            works += [MOVIE, dict(MOVIE, id="exact-id", title="另译", aliases=[], imdb_id="tt1"),
+                      dict(MOVIE, id="wrong-id", title="无同名", aliases=[], imdb_id="tt2", year=2020)]
+            with patch("matches.same_work", wraps=same_work) as compare:
+                self.assertEqual(matcher.verified_metadata(works), {MOVIE["id"], "exact-id"})
+            self.assertLessEqual(compare.call_count, 3, "unrelated titles from the same year were compared")
+
     def test_requires_release_and_kind_or_exact_tmdb_identity(self):
         self.assertTrue(same_work(MOVIE, MATCH))
         self.assertFalse(same_work(MOVIE, dict(MATCH, year=1998)))

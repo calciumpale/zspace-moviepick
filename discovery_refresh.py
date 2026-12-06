@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -176,7 +177,7 @@ def tvmaze_series(as_of=None):
                 movies=[], series=rows)
 
 
-def write(snapshot, output):
+def write(snapshot, output, *, mode=0o644, max_bytes=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -184,7 +185,11 @@ def write(snapshot, output):
             temporary = Path(stream.name)
             json.dump(snapshot, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             stream.write("\n")
-        temporary.chmod(0o644)
+            stream.flush()
+            if max_bytes is not None and stream.tell() > max_bytes:
+                raise ValueError("片单快照超出大小限制")
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
         temporary.replace(output)
     finally:
         if temporary is not None:

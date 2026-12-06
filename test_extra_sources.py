@@ -70,6 +70,19 @@ class Prowlarr:
 
 
 class ExtraSourceTest(unittest.TestCase):
+    def test_failing_queue_provider_marks_previous_progress_stale_until_recovery(self):
+        with patch("extra_sources._JOB_FRESHNESS", 0), patch("extra_sources._JOB_WAIT", 2):
+            initial = self.client.get("/api/jobs")
+            self.assertIn("quark:file1", {job["job_id"] for job in initial.json["jobs"]})
+            with patch.object(self.quark, "jobs", side_effect=TimeoutError("private fixture URL")):
+                stale = self.client.get("/api/jobs")
+            self.assertEqual(stale.status_code, 200)
+            self.assertEqual(stale.json.get("jobs_stale"), ["quark"])
+            self.assertIn("quark:file1", {job["job_id"] for job in stale.json["jobs"]})
+            self.assertNotIn("private fixture URL", stale.get_data(as_text=True))
+            recovered = self.client.get("/api/jobs")
+            self.assertEqual(recovered.json["jobs_stale"], [])
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

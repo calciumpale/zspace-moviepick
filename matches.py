@@ -18,8 +18,8 @@ def normalized(value):
 
 
 def names(card):
-    return {normalized(value) for value in (card.get("title"), card.get("original_title"), *(card.get("aliases") or []))
-            if normalized(value)}
+    return {name for value in (card.get("title"), card.get("original_title"), *(card.get("aliases") or []))
+            if (name := normalized(value))}
 
 
 def same_work(work, candidate):
@@ -35,6 +35,22 @@ def same_work(work, candidate):
     if netflix and candidate.get("netflix_id"):
         return netflix[1] == str(candidate["netflix_id"])
     return bool(work.get("year") and str(work["year"]) == str(candidate.get("year")) and names(work) & names(candidate))
+
+
+def match_keys(card, *, work=False):
+    kind = card.get("kind")
+    if kind not in ("movie", "tv"):
+        return
+    for field in ("imdb_id", "tmdb_id", "netflix_id"):
+        value = card.get(field)
+        if work and field == "netflix_id":
+            identity = re.fullmatch(r"netflix:([0-9]+)", card["id"])
+            value = identity[1] if identity else None
+        if value:
+            yield (kind, field, str(value))
+    if year := card.get("year"):
+        for name in names(card):
+            yield (kind, str(year), name)
 
 
 def video_header(data):
@@ -146,33 +162,17 @@ class Matcher:
         return confirmed
 
     def verified_metadata(self, works):
+        candidates = defaultdict(list)
         with self.queue.db() as db:
-            rows = db.execute("SELECT card FROM direct_checks WHERE expires>? AND card!='null'", (time.time(),))
-            verified = [json.loads(row["card"]) for row in rows]
-        if not verified:
+            for row in db.execute("SELECT card FROM direct_checks WHERE expires>? AND card!='null'", (time.time(),)):
+                card = json.loads(row["card"])
+                for key in match_keys(card):
+                    candidates[key].append(card)
+        if not candidates:
             return set()
-        identity, years = defaultdict(list), defaultdict(list)
-        fields = ("imdb_id", "tmdb_id", "netflix_id")
-        for card in verified:
-            kind, year = card.get("kind"), card.get("year")
-            for field in fields:
-                if card.get(field):
-                    identity[kind, field, str(card[field])].append(card)
-            if year:
-                years[kind, str(year)].append(card)
-        matched = set()
-        for work in works:
-            kind, year = work.get("kind"), work.get("year")
-            candidates = list(years.get((kind, str(year)), ()))
-            for field in fields[:2]:
-                if work.get(field):
-                    candidates.extend(identity.get((kind, field, str(work[field])), ()))
-            prefix, _, netflix_id = work["id"].partition(":")
-            if prefix == "netflix":
-                candidates.extend(identity.get((kind, "netflix_id", netflix_id), ()))
-            if any(same_work(work, candidate) for candidate in candidates):
-                matched.add(work["id"])
-        return matched
+        return {work["id"] for work in works if any(
+            same_work(work, card) for key in match_keys(work) for card in candidates.get(key, ())
+        )}
 
     def match(self, work):
         identifier = work["id"]

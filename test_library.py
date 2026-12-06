@@ -75,6 +75,23 @@ class LibraryTest(unittest.TestCase):
                 self.assertEqual(library.board_info(board)["as_of"], "2099-01-01")
                 self.assertEqual(library.items(board, "片单夜间更新样片")["total"], 1)
 
+    def test_malformed_work_does_not_hide_complete_newer_catalog(self):
+        snapshot = json.loads((library.BUNDLED / "catalog.json").read_bytes())
+        valid = snapshot["movies"][0]
+        snapshot["as_of"] = "2099-01-01"
+        valid["title"] = "新片单正常影片"
+        snapshot["movies"].insert(0, {**valid, "id": "988800", "url": "http://invalid.example"})
+        (self.updated / "catalog.json").write_text(json.dumps(snapshot))
+
+        with (self.assertLogs("library", "WARNING") as messages,
+              patch.object(library, "_load", wraps=library._load) as read):
+            page = library.items("netflix", query="正常影片", include_info=True)
+        read.assert_called_once_with("netflix")
+        self.assertIn("board=netflix snapshot=catalog.json kind=movie invalid=1 total=2", messages.output[0])
+        self.assertEqual([card["id"] for card in page["items"]], ["netflix:" + valid["id"]])
+        self.assertEqual(page["info"]["as_of"], "2099-01-01")
+        self.assertIsNone(library.find("netflix:988800"))
+
     def test_imdb_typed_rankings_identities_and_posters(self):
         imdb = [item for item in library.all_items() if item["board"] == "imdb"]
         self.assertTrue(imdb)

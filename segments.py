@@ -2,13 +2,15 @@
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import islice
+import logging
 import os
 import re
 import threading
 import time
 
 import requests
-from transfers import CHUNK, DownloadError, OriginStatus, _digests, _number, _response, _response_size, _validator
+from transfers import (BASE_HEADERS, CHUNK, DownloadError, OriginStatus, _digests, _number,
+                       _resource_key, _response, _response_size, _validator)
 
 MIN_BYTES = 4 * 1024**2
 INITIAL_CONNECTIONS = 36
@@ -16,26 +18,26 @@ MIN_LANE_BYTES = 768 * 1024
 TARGET_PART_BYTES = 8 * 1024**2
 MAX_PARTS = 288
 CHECKPOINT_INTERVAL = 0.75
-BASE_HEADERS = {"Accept-Encoding": "identity", "User-Agent": "DirectPick/1.0 (personal media library)"}
 NO_RANGES = {400, 403, 405, 416, 501}
 BUSY = {408, 425, 429, 500, 502, 503, 504}
 MAX_INLINE_BACKOFF = 15
+logger = logging.getLogger(__name__)
 
 
 class SingleStream(Exception):
-    """The origin does not serve this closed byte range."""
-
-
-class InvalidBody(DownloadError):
-    """A conflicting representation cannot contribute valid partial progress."""
+    """The range cannot safely be combined with the other staged bytes."""
 
 
 def install(db):
     db.execute("""CREATE TABLE IF NOT EXISTS range_files
                   (job_id TEXT PRIMARY KEY,total INTEGER NOT NULL,prefix INTEGER NOT NULL,
-                   validator TEXT NOT NULL,needs_full INTEGER NOT NULL DEFAULT 0)""")
-    if "needs_full" not in {row[1] for row in db.execute("PRAGMA table_info(range_files)")}:
+                   validator TEXT NOT NULL,needs_full INTEGER NOT NULL DEFAULT 0,
+                   origin_key TEXT NOT NULL DEFAULT '')""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(range_files)")}
+    if "needs_full" not in columns:
         db.execute("ALTER TABLE range_files ADD COLUMN needs_full INTEGER NOT NULL DEFAULT 0")
+    if "origin_key" not in columns:
+        db.execute("ALTER TABLE range_files ADD COLUMN origin_key TEXT NOT NULL DEFAULT ''")
     db.execute("""CREATE TABLE IF NOT EXISTS range_parts
                   (job_id TEXT NOT NULL,start INTEGER NOT NULL,stop INTEGER NOT NULL,pos INTEGER NOT NULL,
                    PRIMARY KEY(job_id,start))""")
@@ -57,7 +59,7 @@ def _get(queue, job, plan, headers, *, session=None):
 
 def _range(response, start, stop, expected):
     if response.status_code == 200:
-        raise SingleStream()
+        raise SingleStream("range_ignored")
     match = re.fullmatch(r"bytes ([0-9]{1,18})-([0-9]{1,18})/([0-9]{1,18})",
                          response.headers.get("Content-Range", ""), re.I)
     length = _number(response.headers.get("Content-Length"))
@@ -92,10 +94,11 @@ def _write(fd, data, offset):
 
 
 class Parts:
-    def __init__(self, queue, job, plan, stream, total, prefix, validator, rows):
+    def __init__(self, queue, job, plan, stream, total, prefix, validator, origin_key, rows):
         self.queue, self.job, self.plan = queue, job, plan
         self.stream, self.fd = stream, stream.fileno()
         self.total, self.prefix, self.validator = total, prefix, validator
+        self.origin_key = origin_key
         self.rows = [list(row) for row in rows]  # [start, stop-exclusive, next byte to request]
         self.positions = [r[2] for r in self.rows]
         self.lock = threading.Lock()
@@ -143,6 +146,8 @@ class Parts:
             headers["If-Range"] = self.validator
         with _get(self.queue, self.job, self.plan, headers, session=session) as response:
             _range(response, start, stop, self.total)
+            if self.origin_key and _resource_key(response) != self.origin_key:
+                raise SingleStream("resource_changed")
             if not _version(response.headers, self.validator):
                 raise DownloadError("来源文件版本已变化，已保留原有分段。")
             last = b""
@@ -163,18 +168,18 @@ class Parts:
                 raise DownloadError("分段下载提前结束，可重试继续。")
             self.put(row, last)
 
-    def full(self):
-        # A provider can withdraw Range support mid-job. Compare all previously committed bytes
-        # during a normal GET and fill only the gaps in the existing private staging file.
+    def full(self, reason):
+        # A single consistent GET can verify everything previously committed and fill the gaps.
+        logger.warning("download_full_fallback job_id=%s reason=%s", self.job["job_id"], reason)
         self.queue._update(self.job, connection_limit=1)
         with self.queue.db() as db:
             db.execute("UPDATE range_files SET needs_full=1 WHERE job_id=?", (self.job["job_id"],))
         before = [row[2] for row in self.rows]
         try:
             self.compare_full()
-        except InvalidBody:
-            # A conflicting response may already have filled earlier gaps. Drop its new receipts
-            # while keeping the state which preceded the response. Network interruptions retain progress.
+        except BaseException:
+            # A later durable span might still conflict. Keep only pre-existing receipts until
+            # the entire response has been compared. The origin is no longer serving ranges.
             for row, pos in zip(self.rows, before):
                 row[2] = pos
             raise
@@ -190,7 +195,7 @@ class Parts:
             i, offset = 0, 0
             for chunk in response.iter_content(CHUNK):
                 if offset + len(chunk) > self.total:
-                    raise InvalidBody("来源返回的数据超过预期长度。")
+                    raise DownloadError("来源返回的数据超过预期长度。")
                 view = memoryview(chunk)
                 while view:
                     row = None if offset < self.prefix else self.rows[i]
@@ -198,7 +203,7 @@ class Parts:
                     if offset < durable:
                         size = min(len(view), durable - offset)
                         if os.pread(self.fd, size, offset) != view[:size]:
-                            raise InvalidBody("来源与本地已下载的内容不一致，原有分段已保留。")
+                            raise DownloadError("来源与本地已下载的内容不一致，原有分段已保留。")
                     else:
                         size = min(len(view), row[1] - offset)
                         self.put(row, view[:size])
@@ -206,7 +211,6 @@ class Parts:
                     view = view[size:]
                     if row is not None and offset == row[1]:
                         i += 1
-                self.save()
             if offset != self.total:
                 raise DownloadError("来源提前结束，可重试继续下载。")
 
@@ -214,7 +218,7 @@ class Parts:
         lanes = min(INITIAL_CONNECTIONS, ceiling) if ramp else ceiling
         self.queue._update(self.job, connection_limit=lanes)
         cancel = threading.Event()
-        no_ranges, busy, failure, retry_at = False, False, None, 0
+        fallback, busy, failure, retry_at = "", False, None, 0
         remaining = iter(missing)
         workers = threading.local()
         start_lock = threading.Lock()
@@ -251,12 +255,12 @@ class Parts:
                             result.result()
                             completed += 1
                             since_increase += 1
-                        except SingleStream:
-                            no_ranges = True
+                        except SingleStream as exc:
+                            fallback = fallback or str(exc)
                             cancel.set()
                         except OriginStatus as exc:
                             if exc.status in NO_RANGES:
-                                no_ranges = True
+                                fallback = fallback or f"http_{exc.status}"
                                 cancel.set()
                             elif exc.status in BUSY:
                                 busy = True
@@ -268,7 +272,7 @@ class Parts:
                         except Exception as exc:
                             failure = exc
                     self.save()
-                    if not (no_ranges or busy or failure):
+                    if not (fallback or busy or failure):
                         outstanding = len(missing) - completed
                         if lanes < min(ceiling, outstanding) and since_increase >= max(4, lanes // 4):
                             lanes = min(lanes * 2, ceiling, outstanding)
@@ -282,12 +286,12 @@ class Parts:
                 wait(pending)
         if failure:
             raise failure
-        return no_ranges, busy, retry_at, lanes
+        return fallback, busy, retry_at, lanes
 
     def parallel(self):
         limit, delay, serial_retries = self.queue.max_connections, 0.25, 0
         while missing := [row for row in self.rows if row[2] < row[1]]:
-            no_ranges, busy, retry_at, lanes = self._parallel_round(missing, min(limit, len(missing)), delay == 0.25)
+            fallback, busy, retry_at, lanes = self._parallel_round(missing, min(limit, len(missing)), delay == 0.25)
             if busy:
                 backoff = max(delay, retry_at - time.monotonic())
                 if backoff > MAX_INLINE_BACKOFF or (lanes == 1 and serial_retries >= 3):
@@ -301,36 +305,40 @@ class Parts:
                     _, accepted = self.queue.live.get(self.job["job_id"], (0, 0))
                 # Start from a proven active connection count if the origin accepted fewer lanes.
                 limit = max(1, min(lanes // 2, accepted if accepted > 1 else lanes))
-            if no_ranges:
-                self.full()
+            if fallback:
+                self.full(fallback)
                 return
 
 
 def receive(queue, job, plan, stream, isolate):
     """Return verified (size, SHA-256), or None for the existing contiguous stream implementation."""
     key = job["job_id"]
+    hashed = _has_digest(plan)
     expected = plan["size"] if plan["size"] is not None else job["total_bytes"]
     length = os.fstat(stream.fileno()).st_size
     with queue.db() as db:
-        layout = db.execute("SELECT total,prefix,validator,needs_full FROM range_files WHERE job_id=?", (key,)).fetchone()
+        layout = db.execute("SELECT total,prefix,validator,needs_full,origin_key FROM range_files WHERE job_id=?", (key,)).fetchone()
         rows = db.execute("SELECT start,stop,pos FROM range_parts WHERE job_id=? ORDER BY start", (key,)).fetchall()
     if layout:
-        total, prefix, validator, needs_full = layout
+        total, prefix, validator, needs_full, origin_key = layout
         if expected is not None and expected != total:
             raise DownloadError("来源文件长度已变化，已保留原有分段。")
         isolate()
     else:
         if expected is not None and (expected - length < MIN_BYTES or length > expected):
             return None
-        if length and not (job["validator"] or _has_digest(plan)):
+        if length and not (job["validator"] or hashed):
             return None
         try:
             with _get(queue, job, plan, {"Range": "bytes=0-0"}) as response:
                 total = _range(response, 0, 1, expected)
                 validator = _validator(response.headers)
                 if (job["validator"] and not _version(response.headers, job["validator"])) or (
-                        not validator and not _has_digest(plan)) or total - length < MIN_BYTES:
+                        not hashed and not validator.startswith('"')) or total - length < MIN_BYTES:
                     return None
+                origin_key = _resource_key(response)
+                if length and job["origin_key"] != origin_key:
+                    origin_key = ""
                 body = response.iter_content(2)
                 if len(next(body, b"")) != 1 or next(body, b""):
                     raise DownloadError("来源未按声明返回探测字节。")
@@ -353,15 +361,15 @@ def receive(queue, job, plan, stream, isolate):
         isolate()
         os.fsync(stream.fileno())
         with queue.db() as db:
-            db.execute("INSERT INTO range_files(job_id,total,prefix,validator) VALUES(?,?,?,?)",
-                       (key, total, prefix, validator))
+            db.execute("INSERT INTO range_files(job_id,total,prefix,validator,origin_key) VALUES(?,?,?,?,?)",
+                       (key, total, prefix, validator, origin_key))
             db.executemany("INSERT INTO range_parts VALUES(?,?,?,?)", ((key, *row) for row in rows))
             db.execute("UPDATE jobs SET total_bytes=?,downloaded_bytes=?,validator=? WHERE job_id=?",
                        (total, prefix, validator, key))
-    parts = Parts(queue, job, plan, stream, total, prefix, validator, rows)
+    parts = Parts(queue, job, plan, stream, total, prefix, validator, "" if hashed else origin_key, rows)
     try:
-        if needs_full:
-            parts.full()
+        if needs_full or (not hashed and (not origin_key or not validator.startswith('"'))):
+            parts.full("resume_full" if needs_full else "unverified_legacy_receipts")
         else:
             parts.parallel()
     finally:

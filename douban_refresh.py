@@ -2,17 +2,19 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from http.client import HTTPException
 import json
 import logging
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from time import sleep
 from urllib.parse import urlencode
+from urllib.request import ProxyHandler, Request, build_opener
 
 import requests
 
 import library
+from discovery_refresh import NoRedirects, write
 
 
 SHELF_SIZE = 500
@@ -75,23 +77,24 @@ def item(raw, rank):
 def poster(url):
     """Read an approved origin poster without following CDN redirects."""
     types = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n", "image/webp": b"RIFF"}
-    with requests.Session() as session:
-        session.trust_env = False
-        with session.get(url, headers={"Accept": "image/jpeg,image/png,image/webp",
-                                      "Referer": "https://m.douban.com/"}, timeout=(3, 6),
-                         stream=True, allow_redirects=False) as response:
-            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+    request = Request(url, headers={"Accept": ",".join(types), "Referer": "https://m.douban.com/"})
+    try:
+        with build_opener(ProxyHandler({}), NoRedirects()).open(request, timeout=6) as response:
+            content_type = response.headers.get_content_type()
             signature = types.get(content_type)
-            if response.status_code != 200 or not signature:
+            if response.status != 200 or not signature:
                 raise ValueError("豆瓣海报响应无效")
-            content = bytearray()
-            for chunk in response.iter_content(16384):
-                content.extend(chunk)
-                if len(content) > MAX_POSTER:
-                    raise ValueError("豆瓣海报尺寸超出限制")
+            length = response.headers.get("Content-Length")
+            content = response.read(MAX_POSTER + 1)
+    except HTTPException as error:
+        raise OSError("豆瓣海报连接提前结束") from error
+    if len(content) > MAX_POSTER:
+        raise ValueError("豆瓣海报尺寸超出限制")
+    if length is not None and (not re.fullmatch(r"[0-9]{1,18}", length.strip()) or int(length) != len(content)):
+        raise ValueError("豆瓣海报连接提前结束")
     if not content.startswith(signature) or (content_type == "image/webp" and content[8:12] != b"WEBP"):
         raise ValueError("豆瓣海报格式不匹配")
-    return bytes(content), content_type
+    return content, content_type
 
 
 def refresh(output):
@@ -108,16 +111,7 @@ def refresh(output):
         raise ValueError("豆瓣片单不完整，继续使用上次快照")
     data = {"source": "豆瓣电影 · 豆瓣高分", "source_url": library.DOUBAN_SOURCE,
             "as_of": today(), "movies": list(movies.values()), "series": []}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
-        scratch = Path(stream.name)
-        try:
-            json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.write("\n")
-            stream.flush()
-            scratch.replace(output)
-        finally:
-            scratch.unlink(missing_ok=True)
+    write(data, output, mode=0o600)
     return len(movies)
 
 

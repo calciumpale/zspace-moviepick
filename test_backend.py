@@ -68,6 +68,28 @@ class Origin(BaseHTTPRequestHandler):
 
 
 class BackendTest(unittest.TestCase):
+    def test_api_rejects_ambiguous_inputs_before_reading_catalog_or_retrying(self):
+        with patch("app.library.items") as read, patch.object(self.queue, "retry", return_value={}) as retry:
+            for path, field in (
+                ("page=" + "9" * 4500, "page"),
+                ("page=1&page=2", "page"),
+                ("direct=false", "direct"),
+                ("sort=unknown", "sort"),
+            ):
+                with self.subTest(path=path[:50]):
+                    response = self.client.get("/api/catalog?board=all&" + path)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json.get("field"), field)
+                    self.assertEqual(response.json["request_id"], response.headers["X-Request-ID"])
+            response = self.client.get("/api/catalog?board=all&paeg=2")
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("page", response.json["error"])
+            response = self.client.post("/api/jobs/unknown/retry", data="{", content_type="application/json")
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json.get("code"), "invalid_json")
+            read.assert_not_called()
+            retry.assert_not_called()
+
     def test_global_title_search_is_independent_of_download_sources(self):
         with patch("app.Matcher.public_cards", side_effect=AssertionError("title search waited for a provider")):
             result = self.client.get("/api/catalog", query_string={"board": "all", "q": "星空长路",

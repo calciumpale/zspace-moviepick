@@ -3,12 +3,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import gzip
-import json
-import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 
+from discovery_refresh import write
 from imdb_refresh import DATASETS, IMDB_DOC, TCONST, download, localize, read_rows
 
 
@@ -86,19 +84,7 @@ def save(groups, output, as_of):
     payload = {"source": "IMDb 片名索引", "source_url": IMDB_DOC, "as_of": as_of.isoformat(),
                "methodology": "按 IMDb 票数选择电影及剧集，保留中文地区名和原名供搜索。",
                "movies": groups["movie"], "series": groups["tv"]}
-    content = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-    if len(content) > MAX_SNAPSHOT_BYTES:
-        raise ValueError("IMDb search snapshot exceeds the catalog size limit")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=output.parent, delete=False) as stream:
-        path = Path(stream.name)
-        try:
-            stream.write(content)
-            stream.flush()
-            path.chmod(0o644)
-            os.replace(path, output)
-        finally:
-            path.unlink(missing_ok=True)
+    write(payload, output, max_bytes=MAX_SNAPSHOT_BYTES)
     return {kind: len(rows) for kind, rows in groups.items()}
 
 

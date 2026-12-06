@@ -10,15 +10,43 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
+import traceback
 from urllib.parse import urlsplit
 
-from flask import Flask, Response, jsonify, request, send_file, url_for
-from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
+from flask import Flask, Response, g, jsonify, request, send_file, url_for
+from werkzeug.exceptions import BadRequest, HTTPException, RequestEntityTooLarge
 
 import library
 from extra_sources import ExtraError, ExtraReads, ExtraSources
 from matches import Matcher, names, normalized, same_work
 from transfers import DEFAULT_RANGE_CONNECTIONS, DownloadError, Queue
+
+
+QUERY_FIELDS = {
+    "catalog": {"board", "q", "kind", "genre", "sort", "page", "direct", "catalog_only"},
+    "search": {"q", "attempt", "verified", "async"},
+    "extra_search": {"q", "kind", "year", "work_id", "attempt", "progressive"},
+    "find_sources": {"id"},
+}
+
+
+def argument(name, default="", *, choices=None, pattern=None, message=None):
+    values = request.args.getlist(name)
+    value = values[0] if values else default
+    if (len(values) > 1 or choices is not None and value not in choices
+            or pattern is not None and not re.fullmatch(pattern, value)):
+        raise ExtraError(message or f"参数 {name} 无效，请只填写一次。", field=name)
+    return value
+
+
+def search_term(*, required=False):
+    raw = argument("q")
+    term = raw.strip()
+    if (len(raw) > 150 or any(ord(char) < 32 or ord(char) == 127 for char in raw)
+            or required and not any(char.isalnum() for char in term)):
+        raise ExtraError("q 请填写 150 字以内的片名。", field="q")
+    return term
 
 
 @lru_cache(maxsize=4)
@@ -132,6 +160,8 @@ def create_app(config=None, *, provider=None, extra=None):
 
     @app.before_request
     def protect_mutations():
+        g.request_id = secrets.token_hex(8)
+        g.started = time.monotonic()
         try:
             raw_host = request.environ.get("HTTP_HOST", "")
             host = urlsplit("//" + raw_host)
@@ -140,7 +170,10 @@ def create_app(config=None, *, provider=None, extra=None):
                     any(c.isspace() or c in ",\\" for c in raw_host) or host.port == 0):
                 raise ValueError
         except ValueError:
-            return jsonify(error="访问地址未获此服务允许。"), 400
+            return jsonify(error="访问地址未获此服务允许。", code="untrusted_host"), 400
+        allowed = QUERY_FIELDS.get(request.endpoint)
+        if allowed is not None and set(request.args) - allowed:
+            raise ExtraError(f"包含未知查询参数。此接口接受 {'、'.join(sorted(allowed))}。")
         if request.method == "POST":
             if not same_origin(host):
                 proof = request.headers.get("X-Direct-Pick-Page", "")
@@ -166,8 +199,30 @@ def create_app(config=None, *, provider=None, extra=None):
             "https://cms-bucket.ws.126.net https://cms-bucket.nosdn.127.net https://dingyue.nosdn.127.net "
             "https://*.img.cctvpic.com; "
             "connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
-        if request.path.startswith("/api/") and (request.endpoint != "douban_poster" or response.status_code != 200):
-            response.headers["Cache-Control"] = "no-store"
+        if request.path.startswith("/api/") or request.endpoint == "health":
+            response.headers["X-Request-ID"] = g.request_id
+            if request.endpoint != "douban_poster" or response.status_code != 200:
+                response.headers["Cache-Control"] = "no-store"
+            if response.status_code >= 400 and response.is_json:
+                payload = response.get_json()
+                payload["request_id"] = g.request_id
+                payload.setdefault("code", {400: "invalid_request", 403: "forbidden", 404: "not_found",
+                                            405: "method_not_allowed", 415: "json_required", 429: "busy",
+                                            502: "invalid_upstream", 503: "unavailable"}.get(response.status_code,
+                                                                                            "request_failed"))
+                response.set_data(app.json.dumps(payload))
+        elapsed = round((time.monotonic() - g.started) * 1000)
+        if response.status_code >= 500:
+            response.headers["X-Request-ID"] = g.request_id
+            error = g.get("failure")
+            stack = traceback.extract_tb(error.__traceback__) if error else ()
+            location = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in stack[-4:])
+            app.logger.error("event=request_failed request_id=%s endpoint=%s status=%d elapsed_ms=%d cause=%s location=%s",
+                             g.request_id, request.endpoint, response.status_code, elapsed,
+                             type(error).__name__ if error else "-", location or "-")
+        elif elapsed > 2000 and request.path.startswith("/api/"):
+            app.logger.warning("event=request_slow request_id=%s endpoint=%s status=%d elapsed_ms=%d",
+                               g.request_id, request.endpoint, response.status_code, elapsed)
         if request.endpoint == "catalog" and response.status_code == 200:
             response.vary.add("Accept-Encoding")
             if request.method == "GET" and request.accept_encodings["gzip"] > 0 and response.content_length >= 1024:
@@ -175,14 +230,39 @@ def create_app(config=None, *, provider=None, extra=None):
                 response.headers["Content-Encoding"] = "gzip"
         return response
 
-    @app.errorhandler(RequestEntityTooLarge)
     @app.errorhandler(BadRequest)
-    def malformed(error):
-        return jsonify(error="请求内容过大或格式无效。"), error.code
+    def malformed(_error):
+        return jsonify(error="请求体格式无效，请发送合法的 JSON。", code="invalid_json"), 400
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def too_large(_error):
+        return jsonify(error="请求体不能超过 8 KiB。", code="body_too_large"), 413
 
     @app.errorhandler(ExtraError)
     def extra_error(error):
-        return jsonify(error=str(error)), error.status
+        payload = {"error": str(error)}
+        if error.field:
+            payload["field"] = error.field
+        g.failure = error.__cause__ or error
+        return jsonify(payload), error.status
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        if not request.path.startswith("/api/"):
+            return error
+        response = error.get_response()
+        message = {404: "没有这个 API，请检查请求路径。", 405: "此 API 不支持该请求方法。"}.get(
+            error.code, "无法处理此请求，请检查参数。")
+        response.set_data(app.json.dumps({"error": message}))
+        response.mimetype = "application/json"
+        return response
+
+    @app.errorhandler(Exception)
+    def server_error(error):
+        if app.testing:
+            raise error
+        g.failure = error
+        return jsonify(error="服务处理失败，请提供请求编号以便排查。", code="internal_error"), 500
 
     @app.get("/")
     def home():
@@ -220,7 +300,11 @@ def create_app(config=None, *, provider=None, extra=None):
     def health():
         with queue.db() as db:
             db.execute("SELECT 1").fetchone()
-        return jsonify(status="ok")
+        workers = sum(thread.is_alive() for thread in queue.worker_threads)
+        state = "disabled" if not app.config["START_WORKERS"] else (
+            "starting" if not queue.worker_threads else "ready" if workers == queue.workers else "degraded"
+        )
+        return jsonify(status="ok", queue=state, active_workers=workers)
 
     @app.post("/api/operator/native-authorization")
     def native_authorization():
@@ -266,12 +350,11 @@ def create_app(config=None, *, provider=None, extra=None):
 
     @app.get("/api/search")
     def search():
-        query = request.args.get("q", "").strip()
-        attempt = request.args.get("attempt", "")
-        if len(query) > 150 or any(ord(char) < 32 for char in query) or not re.fullmatch(r"[0-9]{0,16}", attempt):
-            raise ExtraError("请用 150 字以内的片名搜索。")
-        verified = request.args.get("verified") == "1"
-        if query and request.args.get("async") == "1":
+        query = search_term()
+        attempt = argument("attempt", pattern=r"[0-9]{0,16}")
+        verified = argument("verified", "0", choices=("0", "1")) == "1"
+        asynchronous = argument("async", "0", choices=("0", "1")) == "1"
+        if query and asynchronous:
             result = extra_reads.poll(("public", query, verified, attempt), lambda: read_public_sources(query, verified))
             if result is None:
                 return jsonify(pending=True, results=[]), 202
@@ -281,18 +364,18 @@ def create_app(config=None, *, provider=None, extra=None):
 
     @app.get("/api/catalog")
     def catalog():
-        board = library.public_board(request.args.get("board", ""))
-        query = request.args.get("q", "").strip()
-        kind = request.args.get("kind", "")
-        genre = request.args.get("genre", "")
-        sort = request.args.get("sort", "default")
-        only_direct = request.args.get("direct") == "1"
-        catalog_only = not only_direct and request.args.get("catalog_only") == "1"
-        page = request.args.get("page", 1, type=int)
-        if (board not in (*library.BOARDS, "all") or kind not in ("", "movie", "tv") or
-                genre not in ("", *library.GENRES) or sort not in library.SORT_ORDERS or
-                not 1 <= page <= 5000 or len(query) > 150 or any(ord(char) < 32 for char in query)):
-            return jsonify(error="片单、筛选条件或页码无效。"), 400
+        board = library.public_board(argument("board"))
+        if board not in (*library.BOARDS, "all"):
+            raise ExtraError("board 请选择现有片单。", field="board")
+        query = search_term()
+        kind = argument("kind", choices=("", "movie", "tv"), message="kind 应为 movie 或 tv。")
+        genre = argument("genre", choices=("", *library.GENRES), message="genre 请选择现有题材。")
+        sort = argument("sort", "default", choices=library.SORT_ORDERS, message="sort 应为 default、date 或 rating。")
+        only_direct = argument("direct", "0", choices=("0", "1"), message="direct 应为 0 或 1。") == "1"
+        catalog_only = argument("catalog_only", "0", choices=("0", "1")) == "1" and not only_direct
+        page = int(argument("page", "1", pattern=r"[0-9]{1,4}", message="page 应为 1 至 5000 之间的整数。"))
+        if not 1 <= page <= 5000:
+            raise ExtraError("page 应为 1 至 5000 之间的整数。", field="page")
         try:
             term = normalized(query)
             picks, pick_pages = [], 0
@@ -315,13 +398,13 @@ def create_app(config=None, *, provider=None, extra=None):
             if only_direct:
                 confirmed |= matcher.verified_metadata(library.iter_items())
             result = library.items(board, query=query, page=page, kind=kind, limit=24,
-                                   only_ids=confirmed if only_direct else None, genre=genre, sort=sort)
-            confirmed |= matcher.verified_metadata(result["items"])
+                                   only_ids=confirmed if only_direct else None, genre=genre, sort=sort, include_info=True)
+            if not only_direct:
+                confirmed |= matcher.verified_metadata(result["items"])
             for work in result["items"]:
                 work["availability"] = "found" if work["id"] in confirmed else statuses.get(work["id"], "unknown")
                 if work["id"].startswith("douban:") and work["poster"]:
                     work["poster"] = url_for("douban_poster", subject=work["id"].split(":", 1)[1])
-            result["info"] = None if board == "all" else library.board_info(board)
             # IMDb's rating order is preserved. Out-of-chart releases can supplement the direct-only view.
             if board == "imdb":
                 picks = [card for card in picks if only_direct and
@@ -329,8 +412,8 @@ def create_app(config=None, *, provider=None, extra=None):
             result["pages"] = max(result["pages"], pick_pages)
             result["picks"] = picks
             return jsonify(result)
-        except (OSError, ValueError):
-            return jsonify(error="片单暂时无法读取。"), 503
+        except (OSError, ValueError) as error:
+            raise ExtraError("片单暂时无法读取。", 503) from error
 
     @app.get("/api/catalog/douban-poster/<subject>")
     def douban_poster(subject):
@@ -359,9 +442,7 @@ def create_app(config=None, *, provider=None, extra=None):
 
     @app.get("/api/matches")
     def find_sources():
-        identifier = request.args.get("id", "")
-        if not identifier or len(identifier) > 100:
-            return jsonify(error="请选择片单中的影片。"), 400
+        identifier = argument("id", pattern=r"[^\x00-\x20\x7f]{1,100}", message="id 应为片单中的影片编号。")
         if not searches.acquire(blocking=False):
             return jsonify(error="片源查询正忙，请稍后再试。"), 429
         try:
@@ -370,30 +451,25 @@ def create_app(config=None, *, provider=None, extra=None):
                 return jsonify(error="这部影片已不在当前片单。"), 404
             status, cards = matcher.match(work)
             return jsonify(status=status, results=cards)
-        except (OSError, ValueError):
-            return jsonify(error="片源暂时无法读取，请稍后重试。"), 503
+        except (OSError, ValueError) as error:
+            raise ExtraError("片源暂时无法读取，请稍后重试。", 503) from error
         finally:
             searches.release()
 
     @app.get("/api/jobs")
     def jobs():
-        external, pending = extra.jobs()
+        external, pending, stale = extra.jobs()
         current = queue.jobs() + external
         current.sort(key=lambda job: str(job.get("created_at", "")), reverse=True)
-        return jsonify(jobs=current[:150], jobs_pending=pending)
+        return jsonify(jobs=current[:150], jobs_pending=pending, jobs_stale=stale)
 
     @app.get("/api/extra-sources")
     def extra_search():
-        query = request.args.get("q", "").strip()
-        kind = request.args.get("kind", "")
-        year = request.args.get("year", "")
-        work_id = request.args.get("work_id", "")
-        attempt = request.args.get("attempt", "")
-        if (not 1 <= len(query) <= 150 or not any(char.isalnum() for char in query)
-                or any(ord(char) < 32 for char in query) or kind not in ("", "movie", "tv")
-                or (year and not re.fullmatch(r"(?:18|19|20)\d{2}", year)) or len(work_id) > 100
-                or not re.fullmatch(r"[0-9]{0,16}", attempt)):
-            raise ExtraError("请输入有效片名，再选择片源。")
+        query = search_term(required=True)
+        kind = argument("kind", choices=("", "movie", "tv"), message="kind 应为 movie 或 tv。")
+        year = argument("year", pattern=r"(?:(?:18|19|20)[0-9]{2})?", message="year 应为四位年份。")
+        work_id = argument("work_id", pattern=r"[^\x00-\x20\x7f]{0,100}", message="work_id 应为片单中的影片编号。")
+        attempt = argument("attempt", pattern=r"[0-9]{0,16}")
         work = library.find(work_id) if work_id else None
         if work_id and work is None:
             raise ExtraError("这部影片已不在当前片单。", 404)
@@ -401,7 +477,7 @@ def create_app(config=None, *, provider=None, extra=None):
             query, kind = work["title"], work["kind"]
         elif year:
             work = {"title": query, "year": year}
-        progressive = request.args.get("progressive") == "1"
+        progressive = argument("progressive", "0", choices=("0", "1")) == "1"
         key = ("search", query, kind, year, work_id, attempt, progressive)
         if progressive:
             result = extra_reads.poll(key, lambda publish: extra.search(
@@ -450,7 +526,7 @@ def create_app(config=None, *, provider=None, extra=None):
 
     @app.post("/api/jobs/<job_id>/retry")
     def retry(job_id):
-        if request.get_json(silent=True) not in (None, {}):
+        if request.get_data() and request.get_json() != {}:
             return jsonify(error="重试请求不需要附加参数。"), 400
         if job_id.startswith(("native-", "magnet:", "quark:")):
             return jsonify(job=extra.retry(job_id)), 202

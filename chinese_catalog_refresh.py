@@ -11,13 +11,12 @@ from datetime import datetime, timezone
 import io
 import json
 import math
-import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from discovery_refresh import write
 from imdb_refresh import DATASETS, IMDB_DOC, TCONST, download, read_rows
 
 
@@ -164,17 +163,7 @@ def save(groups, output, data_day):
         "movies": groups["movie"],
         "series": groups["tv"],
     }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            stream.write("\n")
-            stream.flush()
-            os.chmod(temporary, 0o644)
-            os.replace(temporary, output)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write(payload, output)
 
 
 def main():

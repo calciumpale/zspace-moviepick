@@ -10,7 +10,7 @@
 
 ## 在极空间上安装
 
-[下载 v0.5.0 安装包](https://github.com/calciumpale/zspace-direct-pick/releases/tag/v0.5.0)
+[下载 v0.5.0 安装包](https://github.com/calciumpale/zspace-moviepick/releases/tag/v0.5.0)
 
 需要能运行 Docker Compose 的极空间、管理员权限，以及两个允许容器写入的影视目录。极空间 Z4Pro+ 可使用 Compose。原生磁力接入脚本使用极空间官方 Linux x86-64 CLI。
 

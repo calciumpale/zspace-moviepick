@@ -9,7 +9,7 @@ x-install:
 
 services:
   direct-pick:
-    image: zspace-direct-pick:0.5.0
+    image: zspace-moviepick:0.5.0
     build: .
     init: true
     restart: unless-stopped

@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101115">
+  <meta name="color-scheme" content="dark">
+  <meta name="direct-pick-page" content="">
+  <title>直达影视</title>
+  <link rel="icon" href="/static/mark.png" type="image/png">
+  <link rel="apple-touch-icon" href="/static/mark.png">
+  <link rel="stylesheet" href="/static/styles.css?v=050">
+  <script type="module" src="/static/app.js?v=050" fetchpriority="high"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="icon-library" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.6"/><path d="m15.1 15.1 4.1 4.1"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11m-4-4 4 4 4-4M5.2 15.5v3a1.8 1.8 0 0 0 1.8 1.8h10a1.8 1.8 0 0 0 1.8-1.8v-3"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.7 7a2.2 2.2 0 0 1 2.2-2.2h3.3l2.4 2.6h6.5a2.2 2.2 0 0 1 2.2 2.2V17a2.2 2.2 0 0 1-2.2 2.2H5.9A2.2 2.2 0 0 1 3.7 17Z"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M7.5 4.5v15m9-15v15M3.5 9h4m-4 6h4m9-6h4m-4 6h4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="4"/><path d="M10 9v6l5-3z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h13m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4.2 4.2 8.8-9"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.8v4.5l3 1.8"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="#catalog"><img src="/static/mark.png" alt="" width="37" height="37"><span>直达影视</span></a>
+      <nav class="main-nav" aria-label="页面导航">
+        <a id="catalog-nav" href="#catalog" aria-current="page">选片</a>
+        <a id="downloads-nav" href="#downloads">
+          <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+          下载任务 <span id="nav-count" class="nav-count" hidden></span>
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="browse-head" class="browse-head">
+      <h1 id="page-title" tabindex="-1">选片</h1>
+      <form id="search-form" class="search-form" role="search">
+        <label for="query" class="visually-hidden">电影或电视剧名称</label>
+        <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="query" name="q" type="search" placeholder="搜索电影或电视剧" autocomplete="off" enterkeyhint="search" maxlength="100">
+        <button class="primary" type="submit">搜索</button>
+      </form>
+    </div>
+
+    <section id="catalog" aria-labelledby="page-title">
+      <div id="board-controls" class="board-controls" role="group" aria-label="选片榜单">
+        <button type="button" data-board="new-releases" aria-pressed="true">新片速递</button>
+        <button type="button" data-board="netflix" aria-pressed="false">Netflix</button>
+        <button type="button" data-board="china" aria-pressed="false">国产影视</button>
+        <button type="button" data-board="douban" aria-pressed="false">豆瓣高分</button>
+        <button type="button" data-board="imdb" aria-pressed="false">IMDb 评分榜</button>
+        <button type="button" data-board="apple-movies" aria-pressed="false">Apple 电影榜</button>
+        <button type="button" data-board="tvmaze" aria-pressed="false">TVmaze 剧集</button>
+      </div>
+
+      <div class="catalog-controls">
+        <div class="catalog-title">
+          <h2 id="results-title">新片速递</h2>
+          <p id="board-description" class="board-description" hidden></p>
+          <p id="board-attribution" class="board-description" hidden></p>
+        </div>
+        <div class="catalog-filters" role="group" aria-label="片单筛选和排序">
+          <div class="catalog-format">
+            <div id="kind-controls" class="kind-controls" role="group" aria-label="筛选影片类型">
+              <button type="button" data-kind="" aria-pressed="true">全部</button>
+              <button type="button" data-kind="movie" aria-pressed="false">电影</button>
+              <button type="button" data-kind="tv" aria-pressed="false">电视剧</button>
+            </div>
+            <label id="direct-filter" class="direct-filter">
+              <input id="only-direct" type="checkbox">只看有直链
+            </label>
+          </div>
+          <div class="catalog-selects">
+            <label for="catalog-genre" class="visually-hidden">题材</label>
+            <select id="catalog-genre" name="genre" disabled>
+              <option value="">全部题材</option>
+            </select>
+            <label for="catalog-sort" class="visually-hidden">排序</label>
+            <select id="catalog-sort" name="sort">
+              <option value="default">默认排序</option>
+              <option value="date">上映时间优先</option>
+              <option value="rating">评分优先</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <p id="catalog-state" class="empty-state" role="status">正在加载片单…</p>
+      <p id="result-count" class="visually-hidden" role="status"></p>
+      <ul id="results-list" class="results-list" role="list" aria-labelledby="results-title"></ul>
+      <div id="catalog-tail" class="catalog-tail">
+        <p id="catalog-load-status" role="status" hidden></p>
+        <button id="catalog-load-button" class="secondary" type="button" hidden>重试</button>
+      </div>
+    </section>
+
+    <section id="search-view" class="search-view" aria-labelledby="page-title" hidden>
+      <div class="search-tools">
+        <a id="return-catalog" href="#catalog" class="step-back"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>返回榜单</a>
+        <div id="search-kind-controls" class="kind-controls" role="group" aria-label="筛选搜索结果类型">
+          <button type="button" data-kind="" aria-pressed="true">全部</button>
+          <button type="button" data-kind="movie" aria-pressed="false">电影</button>
+          <button type="button" data-kind="tv" aria-pressed="false">电视剧</button>
+        </div>
+      </div>
+
+      <div class="search-section">
+        <h2 id="matching-works-title">匹配影片</h2>
+        <p id="matching-works-status" class="match-state" role="status"></p>
+        <ul id="matching-works" class="results-list matching-works" role="list" aria-labelledby="matching-works-title"></ul>
+        <button id="matching-works-more" class="secondary" type="button" hidden>显示更多影片</button>
+      </div>
+
+      <div class="search-section" aria-labelledby="search-sources-title">
+        <div class="search-section-title">
+          <h2 id="search-sources-title">片源结果</h2>
+          <button id="search-paste-share" class="text-button" type="button">粘贴夸克分享</button>
+        </div>
+        <div class="search-source-groups">
+          <div class="source-section">
+            <h3 id="search-extra-title">磁力与夸克</h3>
+            <p id="search-extra-status" class="match-state" role="status"></p>
+            <ul id="search-extra-list" class="source-results" role="list" aria-labelledby="search-extra-title"></ul>
+            <button id="search-extra-retry" class="secondary" type="button" hidden>重试磁力与夸克</button>
+          </div>
+          <div class="source-section">
+            <h3 id="search-http-title">直链下载</h3>
+            <p id="search-http-status" class="match-state" role="status"></p>
+            <ul id="search-http-list" class="source-results" role="list" aria-labelledby="search-http-title"></ul>
+            <button id="search-http-retry" class="secondary" type="button" hidden>重试直链</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="downloads" class="downloads-panel" aria-labelledby="downloads-title" hidden>
+      <a id="back-downloads" href="#catalog" class="step-back"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg><span>返回榜单</span></a>
+      <div class="section-head">
+        <div>
+          <h1 id="downloads-title" tabindex="-1">下载任务</h1>
+          <p class="subtle">极空间上的共享队列</p>
+        </div>
+        <span id="queue-indicator" class="queue-indicator" hidden></span>
+      </div>
+      <p id="queue-state" class="empty-state queue-empty" role="status">正在同步下载任务…</p>
+      <ul id="job-list" class="job-list" aria-label="下载任务"></ul>
+    </section>
+  </main>
+
+  <dialog id="source-dialog" aria-labelledby="source-title">
+    <div class="dialog-head">
+      <button id="back-sources" type="button" class="step-back">
+        <svg class="icon" aria-hidden="true"><use href="#i-back"/></svg><span id="back-sources-label">返回结果</span>
+      </button>
+      <button id="close-sources" type="button" class="icon-button" aria-label="关闭片源" autofocus>
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <h2 id="source-title"></h2>
+    <p id="source-meta" class="picked-meta" hidden></p>
+    <section id="http-sources" class="source-section" aria-labelledby="http-sources-title" hidden>
+      <h3 id="http-sources-title">直链下载</h3>
+      <p id="match-state" class="match-state" role="status"></p>
+      <ul id="source-results" class="source-results" role="list" aria-labelledby="http-sources-title"></ul>
+    </section>
+    <section class="source-section" aria-labelledby="extra-sources-title">
+      <h3 id="extra-sources-title">磁力与夸克</h3>
+      <p id="extra-state" class="match-state" role="status"></p>
+      <ul id="extra-results" class="source-results" role="list" aria-labelledby="extra-sources-title"></ul>
+      <button id="quark-link-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="quark-link-form">粘贴夸克分享</button>
+      <form id="quark-link-form" class="quark-link-form" aria-label="夸克分享" action="/api/extra-links" method="post" hidden>
+        <label for="quark-link-url">夸克分享链接（必填）</label>
+        <input id="quark-link-url" name="url" type="url" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="quark-link-status" placeholder="https://pan.quark.cn/s/…" required>
+        <label for="quark-link-title">片名（选填）</label>
+        <input id="quark-link-title" name="title" type="text" maxlength="100" autocomplete="off">
+        <p id="quark-link-status" class="match-state" role="status" hidden></p>
+        <button id="quark-link-submit" class="secondary" type="submit">查看文件</button>
+      </form>
+    </section>
+    <a id="official-page" class="official-page" target="_blank" rel="noopener noreferrer" hidden>打开片单来源</a>
+  </dialog>
+
+  <dialog id="destination-dialog" aria-labelledby="destination-title">
+    <form id="destination-form">
+      <div class="dialog-head">
+        <button id="back-destination" type="button" class="step-back">
+          <svg class="icon" aria-hidden="true"><use href="#i-back"/></svg><span>上一步</span>
+        </button>
+        <button id="close-dialog" type="button" class="icon-button" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <h2 id="destination-title">下载到极空间</h2>
+      <p id="picked-title" class="picked-title"></p>
+      <p id="picked-meta" class="picked-meta" hidden></p>
+      <p id="picked-description" class="picked-description" hidden></p>
+      <fieldset id="quark-files" class="quark-files" hidden>
+        <legend>选择要下载的文件</legend>
+        <p id="quark-files-status" class="match-state" role="status"></p>
+        <button id="quark-files-retry" class="secondary" type="button" hidden>重新读取文件</button>
+        <div id="quark-file-options" class="file-options"></div>
+        <button id="quark-files-toggle" class="text-button" type="button" hidden>全选</button>
+      </fieldset>
+      <fieldset id="destination-folders">
+        <legend class="visually-hidden">保存目录</legend>
+        <label class="destination">
+          <span class="destination-icon"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg></span>
+          <span><strong>电影</strong><small>影视库/电影</small></span>
+          <input type="radio" name="kind" value="movie" required>
+        </label>
+        <label class="destination">
+          <span class="destination-icon"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></span>
+          <span><strong>电视剧</strong><small>影视库/电视剧</small></span>
+          <input type="radio" name="kind" value="tv" required>
+        </label>
+      </fieldset>
+      <p id="dialog-message" class="dialog-message" role="alert" hidden></p>
+      <button type="submit" id="start-download" class="primary dialog-submit">开始下载</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

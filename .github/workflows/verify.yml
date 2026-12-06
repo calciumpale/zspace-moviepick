@@ -1,0 +1,40 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      DIRECT_PICK_CATALOG_REFRESH: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Test application
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+          .venv/bin/python -m unittest discover
+          node --check static/app.js
+      - name: Build and start standalone Compose project
+        run: |
+          mkdir -p 'media/电影' 'media/电视剧'
+          docker compose config --quiet
+          docker compose up --build -d --wait --wait-timeout 100
+          curl -fsS http://127.0.0.1:18506/healthz
+          curl -fsS http://127.0.0.1:18506/ -o /tmp/direct-pick-home.html
+          grep -q '新片速递' /tmp/direct-pick-home.html
+          curl -fsS 'http://127.0.0.1:18506/api/catalog?board=new-releases&catalog_only=1' |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["items"] == []'
+      - name: Print container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop temporary project
+        if: always()
+        run: docker compose down --volumes

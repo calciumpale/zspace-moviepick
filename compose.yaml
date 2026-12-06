@@ -1,0 +1,61 @@
+# 极空间选片——直达影视 v0.5.0
+# 极空间图形界面可在此处修改默认值，命令行也可通过 .env 覆盖。
+x-install:
+  bind-ip: &bind_ip "${DIRECT_PICK_BIND_IP:-127.0.0.1}"
+  port: &port "${DIRECT_PICK_PORT:-18506}"
+  hosts: &hosts "${DIRECT_PICK_TRUSTED_HOSTS:-127.0.0.1}"
+  movies: &movies "${DIRECT_PICK_HOST_MOVIES:-./media/电影}"
+  tv: &tv "${DIRECT_PICK_HOST_TV:-./media/电视剧}"
+
+services:
+  direct-pick:
+    image: zspace-direct-pick:0.5.0
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    ports:
+      - target: 8080
+        published: *port
+        host_ip: *bind_ip
+    environment:
+      DIRECT_PICK_TRUSTED_HOSTS: *hosts
+      DIRECT_PICK_WORKERS: "${DIRECT_PICK_WORKERS:-2}"
+      DIRECT_PICK_MAX_CONNECTIONS: "${DIRECT_PICK_MAX_CONNECTIONS:-36}"
+      DIRECT_PICK_CATALOG_REFRESH: "${DIRECT_PICK_CATALOG_REFRESH:-1}"
+      DIRECT_PICK_PANSOU_URL: "${DIRECT_PICK_PANSOU_URL:-}"
+      DIRECT_PICK_PROWLARR_URL: "${DIRECT_PICK_PROWLARR_URL:-}"
+      DIRECT_PICK_PROWLARR_PROVIDER_FILE: "${DIRECT_PICK_PROWLARR_PROVIDER_FILE:-}"
+      DIRECT_PICK_NATIVE_BIN: "${DIRECT_PICK_NATIVE_BIN:-}"
+      DIRECT_PICK_NATIVE_HOME: "${DIRECT_PICK_NATIVE_HOME:-}"
+      DIRECT_PICK_NATIVE_MOVIES: "${DIRECT_PICK_NATIVE_MOVIES:-}"
+      DIRECT_PICK_NATIVE_TV: "${DIRECT_PICK_NATIVE_TV:-}"
+      DIRECT_PICK_NATIVE_OWNER_ID: "${DIRECT_PICK_NATIVE_OWNER_ID:-}"
+      DIRECT_PICK_QUARK_BRIDGE: "${DIRECT_PICK_QUARK_BRIDGE:-}"
+    volumes:
+      - state:/data
+      - type: bind
+        source: *movies
+        target: /media/movies
+        bind:
+          create_host_path: false
+      - type: bind
+        source: *tv
+        target: /media/tv
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+      start_period: 15s
+    stop_grace_period: 35s
+
+volumes:
+  state: {}

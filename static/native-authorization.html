@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>授权极空间原生下载</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/native-authorization.js" defer></script>
+  <style>
+    .setup-panel { max-width: 36rem; margin: 8vh auto; padding: 2rem; }
+    .setup-panel h1 { margin-bottom: 1rem; font-size: 1.75rem; }
+    .setup-panel p { margin-block: .75rem; line-height: 1.6; }
+    .setup-panel input { display: block; max-width: 100%; margin: .5rem 0 1rem; padding: .7rem; }
+    .setup-panel a { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="setup-panel">
+    <h1>授权极空间原生下载</h1>
+    <p>在官方页面选择你的 Z4Pro+。完成授权后，把一次性授权码填回此页。</p>
+    <p id="setup-status" role="status"></p>
+    <button id="setup-start" class="primary" type="button" hidden>生成官方授权链接</button>
+    <p><a id="setup-link" target="_blank" rel="noopener noreferrer" hidden>打开极空间官方授权</a></p>
+    <form id="setup-code" hidden>
+      <label for="setup-value">一次性授权码</label>
+      <input id="setup-value" name="code" type="password" required autocomplete="one-time-code" maxlength="100">
+      <button class="primary" type="submit">连接原生下载器</button>
+    </form>
+  </main>
+</body>
+</html>

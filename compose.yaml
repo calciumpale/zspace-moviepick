@@ -1,4 +1,4 @@
-# 极空间选片——直达影视 v0.5.0
+# 极空间选片——直达影视 v0.5.1
 # 极空间图形界面可在此处修改默认值，命令行也可通过 .env 覆盖。
 x-install:
   bind-ip: &bind_ip "${DIRECT_PICK_BIND_IP:-127.0.0.1}"
@@ -9,7 +9,7 @@ x-install:
 
 services:
   direct-pick:
-    image: zspace-moviepick:0.5.0
+    image: zspace-moviepick:0.5.1
     build: .
     init: true
     restart: unless-stopped

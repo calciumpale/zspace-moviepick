@@ -1,6 +1,6 @@
 # 极空间选片——直达影视
 
-**v0.5.0** · 在自己的 NAS 上浏览影视片单、查找片源和管理下载。
+**v0.5.1** · 在自己的 NAS 上浏览影视片单、查找片源和管理下载。
 
 打开应用先看「新片速递」，浏览最近两个月上映或首播的电影和电视剧。也可以切换到国产影视、Netflix、豆瓣高分、IMDb、Apple 电影榜和 TVmaze 剧集。支持按科幻、悬疑、爱情等题材筛选，按时间或评分排序，向下滚动继续加载。
 
@@ -10,7 +10,7 @@
 
 ## 在极空间上安装
 
-[下载 v0.5.0 安装包](https://github.com/calciumpale/zspace-moviepick/releases/tag/v0.5.0)
+[下载 v0.5.1 安装包](https://github.com/calciumpale/zspace-moviepick/releases/tag/v0.5.1)
 
 需要能运行 Docker Compose 的极空间、管理员权限，以及两个允许容器写入的影视目录。极空间 Z4Pro+ 可使用 Compose。原生磁力接入脚本使用极空间官方 Linux x86-64 CLI。
 

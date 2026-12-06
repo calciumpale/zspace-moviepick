@@ -1,6 +1,6 @@
 FROM python:3.12-slim-bookworm
 
-ARG APP_VERSION=0.5.0
+ARG APP_VERSION=0.5.1
 LABEL org.opencontainers.image.title="极空间选片——直达影视" \
       org.opencontainers.image.version="${APP_VERSION}" \
       org.opencontainers.image.source="https://github.com/calciumpale/zspace-moviepick"
